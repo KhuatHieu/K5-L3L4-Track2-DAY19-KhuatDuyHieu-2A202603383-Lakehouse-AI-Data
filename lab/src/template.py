@@ -147,12 +147,40 @@ def run_direct_vs_catalog_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
         - catalog_count_after_write: int
         - catalog_snapshot_advanced: bool
     """
-    _ = warehouse_dir
+    base_dir = _base_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table(TABLE_NAME, format_version=2)
+    snap_before, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+
+    # Duong 1: doc thang file metadata (giong iceberg_scan(path)) -> chi doc, khong ghi duoc
+    direct_reader = DirectPathTableReader(table.metadata_path)
+    direct_rows = direct_reader.read_rows()
+    try:
+        direct_reader.write_rows([{"chunk_id": "CHUNK-DIRECT-X", "text": "should fail"}])
+        direct_write_blocked = False
+    except PermissionError:
+        direct_write_blocked = True
+
+    # Duong 2: di qua catalog -> ghi atomic (CAS tren con tro metadata), snapshot tien len
+    cat_table = catalog.load_table(TABLE_NAME)
+    extra_chunk = {
+        "doc_id": "POL-COD-01",
+        "doc_version": 1,
+        "team": "dispatch",
+        "depot_id": "HN-CG",
+        "region": "HN-NORTH",
+        "chunk_id": "CHUNK-COD-01C",
+        "text": "Chunk bo sung ghi qua catalog cho drill M2.",
+    }
+    extra_chunk["chunk_hash"] = compute_chunk_hash(extra_chunk["text"])
+    snap_after, _ = cat_table.append_rows([extra_chunk])
+    after_rows = cat_table.read_rows()
+
     return {
-        "direct_read_count": 0,
-        "direct_write_blocked": False,
-        "catalog_count_after_write": 0,
-        "catalog_snapshot_advanced": False,
+        "direct_read_count": len(direct_rows),
+        "direct_write_blocked": direct_write_blocked,
+        "catalog_count_after_write": len(after_rows),
+        "catalog_snapshot_advanced": snap_after > snap_before,
     }
 
 
