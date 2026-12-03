@@ -27,6 +27,22 @@ from lakehouse_engine import (
 )
 
 RAW_DATA_DIR = Path(__file__).resolve().parent.parent / "raw-data"
+TABLE_NAME = "logix.policy_chunks"
+
+
+def _load_chunks(file_name: str) -> List[Dict[str, Any]]:
+    """Doc file JSON trong raw-data va gan chunk_hash (SHA-256 cua text) cho tung chunk."""
+    chunks = json.loads((RAW_DATA_DIR / file_name).read_text(encoding="utf-8"))
+    for c in chunks:
+        c["chunk_hash"] = compute_chunk_hash(c["text"])
+    return chunks
+
+
+def _base_dir(warehouse_dir: Optional[Path]) -> Path:
+    """Neu khong truyen warehouse thi tao thu muc tam rieng (chi dung cho smoke run)."""
+    if warehouse_dir is None:
+        return Path(tempfile.mkdtemp(prefix="lab19-"))
+    return Path(warehouse_dir)
 
 
 # =============================================================================
@@ -44,8 +60,17 @@ def build_run_manifest(
     """TODO 1: Construct the reproducibility contract JSON object pinning
     snapshot_id alongside model_id, dimension, prompt_version, and index_version.
     """
-    _ = (run_id, table_name, snapshot_id, model_id, dimension, prompt_version, index_version)
-    return {}
+    # Manifest la "hop dong tai lap": du thong tin de dung lai chinh xac dau vao cua mot luot chay.
+    # snapshot_id ghim phien ban du lieu; model/dimension/prompt/index ghim phan cau hinh AI.
+    return {
+        "run_id": str(run_id),
+        "table_name": str(table_name),
+        "snapshot_id": int(snapshot_id),
+        "model_id": str(model_id),
+        "dimension": int(dimension),
+        "prompt_version": str(prompt_version),
+        "index_version": str(index_version),
+    }
 
 
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -72,16 +97,40 @@ def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any
         - historical_chunk_hashes: List[str]
         - read_did_not_rollback: bool
     """
-    _ = warehouse_dir
+    base_dir = _base_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table(TABLE_NAME, format_version=2)
+
+    # 1) Nap corpus v1 -> snapshot v1 (COD 1.5%)
+    snap_v1, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+
+    # 2) Ghi run manifest ghim snap_v1 xuong dia (luot chay "hom qua" dung snapshot nay)
+    manifest = build_run_manifest(run_id="run-ops-001", table_name=TABLE_NAME, snapshot_id=snap_v1)
+    manifest_path = base_dir / "run_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # 3) Cap nhat corpus v2 (COD 2.0%) bang replace theo chunk_id -> snapshot v2
+    snap_v2 = table.replace_rows_by_key(_load_chunks("logix_corpus_v2_update.json"), key_field="chunk_id")
+
+    # 4) Doc lai manifest TU DIA (khong dung bien trong bo nho) roi time travel ve snapshot da ghim
+    pinned = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=int(pinned["snapshot_id"]))
+    latest_rows = table.read_rows()
+
+    def cod_text(rows: List[Dict[str, Any]]) -> str:
+        return next(r["text"] for r in rows if r["chunk_id"] == "CHUNK-COD-01A")
+
+    # 5) Doc snapshot cu khong doi con tro current snapshot (khac voi rollback)
+    current_after = table.current_snapshot_id
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": current_after,
+        "historical_cod_text": cod_text(historical_rows),
+        "latest_cod_text": cod_text(latest_rows),
+        "historical_chunk_hashes": [str(r["chunk_hash"]) for r in historical_rows],
+        "read_did_not_rollback": current_after == snap_v2,
     }
 
 
