@@ -262,8 +262,31 @@ def reembed_incremental(
     CRITICAL: Preserve ALL prior rows in `existing_embeddings` so old and new vectors
     coexist on separate rows during model/dimension cutover!
     """
-    _ = (chunks, existing_embeddings, embedder, model_id, dimension)
-    return []
+    # Khoa da co: noi dung (hash) + model + dimension. Cung text nhung khac dimension -> khoa khac.
+    seen_keys = {
+        (str(row["chunk_hash"]), str(row["model_id"]), int(row["dimension"]))
+        for row in existing_embeddings
+    }
+    # Giu TOAN BO hang cu de vector 64d va 128d cung ton tai trong luc cutover.
+    output: List[Dict[str, Any]] = list(existing_embeddings)
+
+    for chunk in chunks:
+        c_hash = str(chunk.get("chunk_hash") or compute_chunk_hash(chunk["text"]))
+        key = (c_hash, str(model_id), int(dimension))
+        if key in seen_keys:
+            continue  # noi dung chua doi -> dung lai vector, khong goi embedder
+        vector = embedder.embed(chunk["text"], dimension=int(dimension))
+        output.append(
+            {
+                "chunk_id": chunk.get("chunk_id"),
+                "chunk_hash": c_hash,
+                "model_id": str(model_id),
+                "dimension": int(dimension),
+                "vector": vector,
+            }
+        )
+        seen_keys.add(key)
+    return output
 
 
 def run_hash_keyed_reembed_drill() -> Dict[str, Any]:
